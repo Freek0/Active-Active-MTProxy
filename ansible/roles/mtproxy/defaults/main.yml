@@ -1,0 +1,11 @@
+---
+mtproxy_replicas: 2
+mtproxy_base_port: 1443
+mtproxy_port_increment: 1000
+mtproxy_deployment_dir: "/opt/mtproxy"
+
+haproxy_bind_port: 443
+haproxy_balance_method: leastconn
+haproxy_stats_port: 8404
+haproxy_stats_enable: true
+haproxy_use_transparent: true

@@ -1,0 +1,92 @@
+---
+- name: Check if Docker is installed
+  ansible.builtin.command: docker --version
+  register: docker_version
+  changed_when: false
+  failed_when: false
+
+- name: Install required packages for Docker installation
+  ansible.builtin.package:
+    name: "{{ item }}"
+    state: present
+  loop: "{{ (ansible_os_family == 'Debian') | ternary(
+    ['apt-transport-https', 'ca-certificates', 'curl', 'gnupg', 'lsb-release'],
+    ['yum-utils', 'device-mapper-persistent-data', 'lvm2']
+  ) }}"
+  when:
+    - install_docker | bool
+    - docker_version.rc != 0
+  become: true
+
+- name: Add Docker GPG key
+  ansible.builtin.apt_key:
+    url: "{{ docker_repo_url_debian }}/{{ ansible_distribution | lower }}/gpg"
+    state: present
+  when:
+    - ansible_os_family == "Debian"
+    - install_docker | bool
+    - docker_version.rc != 0
+  become: true
+
+- name: Add Docker repository
+  ansible.builtin.apt_repository:
+    repo: "deb [arch={{ ansible_architecture }}] {{ docker_repo_url_debian }}/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable"
+    state: present
+    update_cache: yes
+  when:
+    - ansible_os_family == "Debian"
+    - install_docker | bool
+    - docker_version.rc != 0
+  become: true
+
+- name: Add Docker repository
+  ansible.builtin.yum_repository:
+    name: docker-ce
+    description: Docker CE Repository
+    baseurl: "{{ docker_repo_url_redhat }}/{{ ansible_distribution_major_version }}/$basearch/stable"
+    gpgcheck: yes
+    gpgkey: "{{ docker_repo_url_redhat }}/gpg"
+    enabled: yes
+  when:
+    - ansible_os_family == "RedHat"
+    - install_docker | bool
+    - docker_version.rc != 0
+  become: true
+
+- name: Install Docker
+  ansible.builtin.package:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+    state: present
+  when:
+    - install_docker | bool
+    - docker_version.rc != 0
+  become: true
+  register: docker_installed
+
+- name: Start and enable Docker service
+  ansible.builtin.systemd:
+    name: docker
+    state: started
+    enabled: yes
+  when:
+    - install_docker | bool
+    - docker_version.rc != 0
+  become: true
+
+- name: Add user to docker group
+  ansible.builtin.user:
+    name: "{{ ansible_user }}"
+    groups: docker
+    append: yes
+  when:
+    - install_docker | bool
+    - docker_version.rc != 0
+    - ansible_user != "root"
+  become: true
+
+- name: Verify Docker installation
+  ansible.builtin.command: docker --version
+  changed_when: false

@@ -1,0 +1,199 @@
+---
+
+- name: Verify Docker is installed
+  ansible.builtin.command: docker --version
+  register: docker_check
+  changed_when: false
+  failed_when: false
+
+- name: Assert Docker is installed
+  ansible.builtin.assert:
+    that:
+      - docker_check.rc == 0
+    fail_msg: "Docker is not installed. Run the 'docker' role first."
+
+- name: Ensure required directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - "{{ mtproxy_deployment_dir }}/config"
+    - "{{ mtproxy_deployment_dir }}/secrets"
+    - "{{ mtproxy_deployment_dir }}/docker"
+  become: true
+
+- name: Install required packages
+  ansible.builtin.package:
+    name:
+      - curl
+      - openssl
+    state: present
+  become: true
+
+- name: Ensure MTProxy proxy secret file exists
+  ansible.builtin.get_url:
+    url: https://core.telegram.org/getProxySecret
+    dest: "{{ mtproxy_deployment_dir }}/secrets/proxy-secret"
+    mode: '0644'
+  become: true
+
+- name: Ensure MTProxy proxy config file exists
+  ansible.builtin.get_url:
+    url: https://core.telegram.org/getProxyConfig
+    dest: "{{ mtproxy_deployment_dir }}/secrets/proxy-multi.conf"
+    mode: '0644'
+  become: true
+
+- name: Generate random secrets for MTProxy instances
+  ansible.builtin.shell: openssl rand -hex 16 | tr -d '\n'
+  register: generated_secrets
+  loop: "{{ range(1, (mtproxy_replicas | int) + 1) | list }}"
+  when: mtproxy_secrets is not defined or (mtproxy_secrets | length < (mtproxy_replicas | int))
+  changed_when: false
+  no_log: true
+
+- name: Set generated secrets list
+  ansible.builtin.set_fact:
+    mtproxy_secrets: "{{ generated_secrets.results | map(attribute='stdout') | map('trim') | list }}"
+  when: generated_secrets is defined and generated_secrets.results | length > 0
+  no_log: true
+
+- name: Create MTProxy config directories
+  ansible.builtin.file:
+    path: "{{ mtproxy_deployment_dir }}/config/mtproxy{{ item }}"
+    state: directory
+    mode: '0755'
+  loop: "{{ range(1, (mtproxy_replicas | int) + 1) | list }}"
+  become: true
+
+- name: Copy proxy secret file to each MTProxy config directory
+  ansible.builtin.copy:
+    src: "{{ mtproxy_deployment_dir }}/secrets/proxy-secret"
+    dest: "{{ mtproxy_deployment_dir }}/config/mtproxy{{ item }}/proxy-secret"
+    mode: '0644'
+  loop: "{{ range(1, (mtproxy_replicas | int) + 1) | list }}"
+  become: true
+
+- name: Copy proxy config file to each MTProxy config directory
+  ansible.builtin.copy:
+    src: "{{ mtproxy_deployment_dir }}/secrets/proxy-multi.conf"
+    dest: "{{ mtproxy_deployment_dir }}/config/mtproxy{{ item }}/proxy-multi.conf"
+    mode: '0644'
+  loop: "{{ range(1, (mtproxy_replicas | int) + 1) | list }}"
+  become: true
+
+- name: Generate HAProxy configuration
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: "{{ mtproxy_deployment_dir }}/config/haproxy.cfg"
+    mode: '0644'
+  register: haproxy_config_result
+  become: true
+
+- name: Copy Docker files to deployment directory
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../docker/Dockerfile.mtproxy"
+    dest: "{{ mtproxy_deployment_dir }}/docker/Dockerfile.mtproxy"
+    mode: '0644'
+  become: true
+
+- name: Build MTProxy Docker image
+  community.docker.docker_image:
+    name: mtproxy
+    build:
+      path: "{{ mtproxy_deployment_dir }}"
+      dockerfile: docker/Dockerfile.mtproxy
+    source: build
+  become: true
+
+- name: Create and start MTProxy containers
+  community.docker.docker_container:
+    name: "mtproxy{{ item }}"
+    image: mtproxy:latest
+    network_mode: host
+    state: started
+    restart_policy: unless-stopped
+    env:
+      SECRET: "{{ mtproxy_secrets[item - 1] | trim }}"
+      PORT: "{{ (mtproxy_base_port + (item - 1) * mtproxy_port_increment) | string }}"
+    command:
+      - -u
+      - nobody
+      - -S
+      - "{{ mtproxy_secrets[item - 1] | trim }}"
+      - -H
+      - "{{ mtproxy_base_port + (item - 1) * mtproxy_port_increment }}"
+      - --aes-pwd
+      - /etc/mtproxy/proxy-secret
+      - /etc/mtproxy/proxy-multi.conf
+      - -M
+      - "1"
+    volumes:
+      - "{{ mtproxy_deployment_dir }}/config/mtproxy{{ item }}:/etc/mtproxy:ro"
+    healthcheck:
+      test: ["CMD", "sh", "-c", "nc -4 -z 127.0.0.1 {{ mtproxy_base_port + (item - 1) * mtproxy_port_increment }} || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+  loop: "{{ range(1, (mtproxy_replicas | int) + 1) | list }}"
+  become: true
+  no_log: true
+
+- name: Get all running MTProxy containers
+  ansible.builtin.shell: |
+    docker ps -a --format "{{ '{{.Names}}' }}" | grep "^mtproxy[0-9]\+$" | sed 's/mtproxy//' | sort -n
+  register: all_mtproxy_containers
+  changed_when: false
+  become: true
+
+- name: Set fact for containers to remove
+  ansible.builtin.set_fact:
+    containers_to_remove: "{{ all_mtproxy_containers.stdout_lines | default([]) | map('int') | select('>', (mtproxy_replicas | int)) | list }}"
+
+- name: Stop and remove extra MTProxy containers
+  community.docker.docker_container:
+    name: "mtproxy{{ item }}"
+    state: absent
+  loop: "{{ containers_to_remove | default([]) }}"
+  when: containers_to_remove | default([]) | length > 0
+  register: removed_containers
+  become: true
+  notify: reload_haproxy
+
+- name: Wait for MTProxy containers to be ready
+  ansible.builtin.wait_for:
+    port: "{{ mtproxy_base_port + (item - 1) * mtproxy_port_increment }}"
+    host: 127.0.0.1
+    delay: 5
+    timeout: 30
+  loop: "{{ range(1, (mtproxy_replicas | int) + 1) | list }}"
+  ignore_errors: true
+
+- name: Create and start HAProxy container
+  community.docker.docker_container:
+    name: haproxy
+    image: haproxy:2.8-alpine
+    network_mode: host
+    state: started
+    restart_policy: unless-stopped
+    user: "0:0"
+    capabilities:
+      - NET_BIND_SERVICE
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - "{{ mtproxy_deployment_dir }}/config/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:rw"
+    healthcheck:
+      test: ["CMD", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+  become: true
+
+- name: Update HAProxy config in container
+  ansible.builtin.shell: |
+    docker exec -i haproxy sh -c 'cat > /usr/local/etc/haproxy/haproxy.cfg' < "{{ mtproxy_deployment_dir }}/config/haproxy.cfg"
+  become: true
+  notify: reload_haproxy

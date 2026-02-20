@@ -1,0 +1,33 @@
+FROM debian:bookworm-slim AS builder
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    curl \
+    build-essential \
+    libssl-dev \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/TelegramMessenger/MTProxy.git .
+RUN make
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    netcat-openbsd \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/mtproxy
+
+COPY --from=builder /build/objs/bin/mtproto-proxy /usr/local/bin/mtproto-proxy
+
+RUN mkdir -p /etc/mtproxy
+
+EXPOSE 443
+
+ENTRYPOINT ["/usr/local/bin/mtproto-proxy"]

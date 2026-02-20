@@ -1,0 +1,28 @@
+---
+- name: Reload HAProxy gracefully
+  ansible.builtin.shell: |
+    set -e
+    PORT={{ haproxy_bind_port }}
+    
+    if ! docker exec haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg >/dev/null 2>&1; then
+      echo "ERROR: Configuration validation failed"
+      exit 1
+    fi
+    
+    OLD_PIDS=$(docker exec haproxy sh -c "ps | grep '[h]aproxy' | awk '{print \$1}' | tr '\n' ' ' | sed 's/ *$//'")
+    
+    if [ -z "$OLD_PIDS" ] || ! echo "$OLD_PIDS" | grep -qE '^[0-9 ]+$'; then
+      echo "No HAProxy process found"
+      exit 0
+    fi
+    
+    iptables -I INPUT -p tcp --dport $PORT --syn -j DROP || true
+    sleep 1
+    
+    docker exec haproxy sh -c "haproxy -f /usr/local/etc/haproxy/haproxy.cfg -D -p /var/run/haproxy.pid -sf $OLD_PIDS" || {
+      iptables -D INPUT -p tcp --dport $PORT --syn -j DROP || true
+      exit 1
+    }
+    
+    iptables -D INPUT -p tcp --dport $PORT --syn -j DROP || true
+  become: true

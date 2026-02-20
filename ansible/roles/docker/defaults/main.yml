@@ -1,0 +1,4 @@
+---
+install_docker: true
+docker_repo_url_debian: "https://download.docker.com/linux"
+docker_repo_url_redhat: "https://download.docker.com/linux/centos"

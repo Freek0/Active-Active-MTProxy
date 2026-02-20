@@ -1,0 +1,44 @@
+global
+    log stdout format raw local0
+    master-worker
+    maxconn 4096
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+    timeout connect 5s
+    timeout client 30s
+    timeout server 30s
+    timeout check 3s
+    retries 3
+
+{% if haproxy_stats_enable %}
+listen stats
+    bind *:{{ haproxy_stats_port }}
+    mode http
+    stats enable
+    stats uri /stats
+    stats refresh 10s
+    stats admin if TRUE
+{% endif %}
+
+frontend mtproxy_frontend
+    bind *:{{ haproxy_bind_port }}{% if haproxy_use_transparent %} transparent{% endif %}
+
+    mode tcp
+    default_backend mtproxy_backend
+
+
+backend mtproxy_backend
+    mode tcp
+    balance {{ haproxy_balance_method }}
+    option tcp-check
+    tcp-check connect
+{% if haproxy_use_transparent %}
+    source 0.0.0.0 usesrc clientip
+{% endif %}
+{% for i in range(1, (mtproxy_replicas | int) + 1) %}
+    server mtproxy{{ i }} 127.0.0.1:{{ mtproxy_base_port + (i - 1) * mtproxy_port_increment }} check inter 1s fall 3 rise 2
+{% endfor %}

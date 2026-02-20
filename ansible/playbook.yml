@@ -1,0 +1,11 @@
+---
+- name: Deploy Active-Active MTProxy with HAProxy
+  hosts: all
+  become: true
+  vars:
+    install_docker: true
+    mtproxy_replicas: 2
+
+  roles:
+    - docker
+    - mtproxy
